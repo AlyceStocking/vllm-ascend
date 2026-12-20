@@ -712,7 +712,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
-                    HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+                    # A6: fla_npu's aclnnChunkGatedDeltaRuleFwd rejects chunkSize=32
+                    # (EZ0026, Ascend950 only); excluding it falls back to chunk64.
+                    # HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.INDEXER_QUANT_CACHE,
