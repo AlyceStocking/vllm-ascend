@@ -206,7 +206,7 @@ def _reference_attention(inputs):
 
 
 def _run_custom_op(inputs, return_softmax_lse=False):
-    if get_ascend_device_type() == AscendDeviceType.A5:
+    if get_ascend_device_type() in (AscendDeviceType.A5, AscendDeviceType.A6):
         bootstrap_custom_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
     return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
@@ -262,6 +262,108 @@ def test_kv_quant_sparse_flash_attention_vllm():
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A6, reason="Requires the A6 packed KV kernel.")
+@pytest.mark.parametrize("kv_dtype", (torch.int8, torch.float8_e4m3fn))
+@pytest.mark.parametrize("rope_dim", (0, 64))
+@pytest.mark.parametrize("capacity", (6, 12, 20, 33))
+@pytest.mark.parametrize("return_lse", (False, True))
+@torch.inference_mode()
+def test_a6_glm_paged_kv(rope_dim, capacity, return_lse, kv_dtype):
+    # Physical T selects four parts, two parts or a whole query within the A6 pair budget.
+    rng = torch.Generator().manual_seed(2051)
+    heads, width, dim, page = 64, 2051, 512, 128
+    pages = math.ceil(width / page)
+    lengths = (width, 2048, 1023, 3, 0)
+    shape = (2, pages * page, dim)
+    if kv_dtype == torch.float8_e4m3fn:
+        logical_kv = (torch.randn(shape, generator=rng) * 45).clamp(-400, 400).to(kv_dtype)
+        scales = 0.005 + torch.rand(*shape[:2], 4, generator=rng) * 0.023
+    else:
+        logical_kv = torch.randint(-24, 25, shape, generator=rng, dtype=kv_dtype)
+        scales = 0.01 + torch.rand(*shape[:2], 4, generator=rng) * 0.12
+    rope = torch.randn(2, pages * page, rope_dim, generator=rng).to(torch.bfloat16)
+    query = torch.randn(capacity, heads, dim + rope_dim, generator=rng).to(torch.bfloat16)
+    packed = torch.cat((logical_kv.view(torch.int8), rope.view(torch.int8), scales.view(torch.int8)), -1)
+    table = torch.randperm(2 * pages, generator=rng, dtype=torch.int32).reshape(2, pages)
+    cache = torch.empty((2 * pages, page, 1, packed.size(-1)), dtype=torch.int8)
+    cache[table.flatten().long()] = packed.reshape_as(cache)
+    indices = torch.full((capacity, 1, width), -1, dtype=torch.int32)
+    scale = (dim + rope_dim) ** -0.5
+    expected = torch.zeros(capacity, heads, dim)
+    maxima = torch.full((capacity, heads), torch.finfo(torch.float32).min)
+    sums = torch.zeros((capacity, heads))
+    for row, count in enumerate(lengths):
+        if count == 0:
+            continue
+        batch = 0 if row < 3 else 1
+        selected = torch.randperm(2048, generator=rng, dtype=torch.int32)[:count]
+        if count > 2048:
+            selected = torch.cat((selected, torch.arange(2048, count, dtype=torch.int32)))
+        indices[row, 0, :count] = selected
+        ids = selected.long()
+        value = (logical_kv[batch].float()[ids] * scales[batch, ids].repeat_interleave(128, dim=-1)).to(torch.bfloat16)
+        key = torch.cat((value, rope[batch, ids]), -1)
+        scores = (query[row].float() @ key.float().T) * scale
+        maxima[row] = scores.amax(-1)
+        sums[row] = (scores - maxima[row, :, None]).exp().sum(-1)
+        expected[row] = scores.softmax(-1) @ value.float()
+
+    cache = cache.view(kv_dtype)
+    # Both key and value alias the packed cache in the model adaptor.
+    inputs = {
+        "query": query,
+        "key": cache,
+        "value": cache,
+        "sparse_indices": indices,
+        "block_table": table,
+        "actual_seq_lengths_query": torch.tensor([3, 5], dtype=torch.int32),
+        "actual_seq_lengths_kv": torch.tensor([pages * page] * 2, dtype=torch.int32),
+        "scale_value": scale,
+        "key_quant_mode": 2,
+        "value_quant_mode": 2,
+        "sparse_block_size": 1,
+        "layout_query": "TND",
+        "layout_kv": "PA_BSND",
+        "sparse_mode": 3,
+        "attention_mode": 2,
+        "quant_scale_repo_mode": 1,
+        "tile_size": 128,
+        "rope_head_dim": rope_dim,
+    }
+    out, actual_max, actual_sum = _run_custom_op(_to_npu(inputs), return_lse)
+    torch.testing.assert_close(out.cpu().float(), expected, atol=0.025, rtol=0.02)
+    assert torch.count_nonzero(out[4:].cpu()) == 0
+    if return_lse:
+        torch.testing.assert_close(actual_max[0, :4].cpu(), maxima[:4], atol=0.025, rtol=0.005)
+        torch.testing.assert_close(actual_sum[0, :4].cpu(), sums[:4], atol=0.08, rtol=0.02)
+
+    if kv_dtype == torch.float8_e4m3fn and not return_lse:
+        # Exercise dense occupancy, including the first query that wraps to a second row per pair.
+        # Empty graph padding alone does not reproduce the repeated-launch failure.
+        inputs["query"] = query[:1].expand_as(query).contiguous()
+        inputs["sparse_indices"] = indices[:1].expand_as(indices).contiguous()
+        inputs["actual_seq_lengths_query"] = torch.tensor([capacity, capacity], dtype=torch.int32)
+        device_inputs = _to_npu(inputs)
+        device_inputs["value"] = device_inputs["key"]
+        stream = torch.npu.Stream()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            _run_custom_op(device_inputs)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                for _ in range(20):
+                    replay_out = _run_custom_op(device_inputs)[0]
+            for _ in range(5):
+                graph.replay()
+            torch.testing.assert_close(
+                replay_out.cpu().float(), expected[:1].expand_as(expected), atol=0.025, rtol=0.02
+            )
+        assert (actual_max[0, 4:].cpu() < -1e30).all()
+        assert torch.count_nonzero(actual_sum[0, 4:].cpu()) == 0
+    else:
+        assert actual_max.numel() == actual_sum.numel() == 0
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires the A5 packed FP8 kernel.")

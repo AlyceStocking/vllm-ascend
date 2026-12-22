@@ -16,6 +16,7 @@
 #define KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_COMMON_ARCH35_H
 #include <type_traits>
 #include "qsfa_a5_address_precompute.h"
+#include "../qsfa_a6_decode.h"
 #include "kernel_tiling/kernel_tiling.h"
 
 // The installed AscendC package flattens each dependency's op_kernel directory.
@@ -59,7 +60,11 @@ constexpr uint32_t BUFFER_SIZE_128K = 131072; // 131072表示128 * 1024
 constexpr uint32_t L0AB_SHARED_SIZE_64K = 65536; // 65536表示64*1024
 constexpr uint32_t L0C_SHARED_SIZE_256K = 262144; // 262144表示256 * 1024
 
+#if defined(QSFA_ARCH92)
+constexpr uint32_t CV_RATIO = 1;
+#else
 constexpr uint32_t CV_RATIO = 2;
+#endif
 constexpr uint64_t SYNC_MODE = 4;
 
 static constexpr uint32_t QSFA_SYNC_MODE0 = 0;

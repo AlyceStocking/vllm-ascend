@@ -11,6 +11,61 @@ from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.ops.triton import glm5_next_cann_keypool as adapters
 
 
+@pytest.mark.parametrize(
+    "counts,starts,padding,evict",
+    [
+        ([16384], [0], 0, False),
+        ([4096, 9, 21], [0, 61, 3], 2, True),
+        ([1, 6, 3, 18], [3, 13, 6, 33], 4, True),
+        ([2, 0, 3], [1, 0, 1], 7, False),
+        ([1] * 129, [3] * 129, 0, True),
+    ],
+)
+@torch.inference_mode()
+def test_compact_pool_addresses(counts, starts, padding, evict):
+    """Every full pool owns one output row, including evicted cache entries."""
+    n = len(counts)
+    actual = sum(counts)
+    tokens = actual + padding
+    logical, pool = 2176, 4
+    ends = torch.tensor([0, *counts]).cumsum(0, dtype=torch.int32)
+    positions = torch.cat([torch.arange(start, start + count) for start, count in zip(starts, counts)])
+    slots = torch.cat([positions[ends[i] : ends[i + 1]] + logical * (1 + i * 20) for i in range(n)])
+    if evict:
+        slots[3::28] = -1
+    common = SimpleNamespace(
+        num_reqs=n,
+        num_actual_tokens=actual,
+        query_start_loc=ends.npu(),
+        seq_lens=torch.tensor([a + c for a, c in zip(starts, counts)], dtype=torch.int32).npu(),
+        positions=positions.npu(),
+        slot_mapping=slots.npu(),
+    )
+
+    def buf(size, dtype=torch.int64):
+        return torch.full((size,), 77, dtype=dtype, device="npu")
+
+    buffers = SimpleNamespace(
+        positions=buf(tokens),
+        slot_mapping=buf(tokens),
+        seq_lens=buf(n),
+        raw_seq_lens=buf(n, torch.int32),
+        query_start_loc=buf(n + 1, torch.int32),
+        cum_query_lens=buf(n),
+        start_pos=buf(n, torch.int32),
+        pool_tail=buf(n),
+        start_offsets=buf(n, torch.int32),
+        pooled_slot_mapping=buf(tokens + 1),
+    )
+    adapters.build_keypool_metadata(common, buffers, tokens, actual, logical, pool)
+    expected = torch.full((tokens + 1,), 77, dtype=torch.int64)
+    expected[: 1 + min(tokens, tokens // pool + n)] = -1
+    # Row zero is the sentinel. Padding must not overwrite the guard after the live slice.
+    completed = slots[(positions + 1) % pool == 0] // pool
+    expected[1 : 1 + completed.numel()] = completed
+    torch.testing.assert_close(buffers.pooled_slot_mapping.cpu(), expected, rtol=0, atol=0)
+
+
 @torch.inference_mode()
 def test_cann_facing_metadata_and_tail_indices():
     device = "npu"
@@ -69,6 +124,9 @@ def test_cann_facing_metadata_and_tail_indices():
     assert speculative.retained_indices.cpu().tolist() == [[0, 1, 2], [3, 4, 5], [3, 4, 5]]
     assert speculative.write_indices.cpu().tolist() == [[82, 83, 84], [5, 6, 0], [-1, -1, -1]]
     common.slot_mapping[1] = -1
+    # The circular cache manager has no slot mapping. Its live rows are determined by query boundaries.
+    circular = adapters.build_tail_inputs(common, 4, 7, 80, 3, tail_buffers, use_slot_mapping=False)
+    assert circular.write_indices.cpu().tolist() == [[82, 83, 84], [5, 6, 0], [-1, -1, -1]]
     speculative = adapters.build_tail_inputs(common, 4, 9, 80, 6, tail_buffers)
     assert speculative.write_indices.cpu().tolist() == [
         [-1, -1, -1, 87, -1, 80],

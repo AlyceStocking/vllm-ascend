@@ -13,9 +13,15 @@
  * \brief
  */
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+#define QSFA_ARCH92 1
+#define FA_AIV_PER_AIC 1
+#endif
+
 #include "kernel_operator.h"
 #include "kv_quant_sparse_flash_attention_vllm_template_tiling_key.h"
-#if (__CCE_AICORE__ == 310)
+#if (__CCE_AICORE__ == 310) || defined(QSFA_ARCH92)
+#define QSFA_REGBASE 1
 #include "arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
 #else
 #include "kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
@@ -23,8 +29,8 @@
 
 using namespace AscendC;
 
-#if (__CCE_AICORE__ == 310)
-#if defined(__DAV_C310_CUBE__)
+#if defined(QSFA_REGBASE)
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C920_CUBE__)
 #define QSFA_OP_IMPL(templateClass, tilingdataClass, ...)                                                 \
     do {                                                                                                  \
         using CubeBlockType = typename std::conditional<g_coreType == AscendC::AIC,                       \
@@ -163,7 +169,7 @@ __aicore__ inline void DispatchKernelDtype310(
 }
 #endif
 
-#if (__CCE_AICORE__ != 310)
+#if !defined(QSFA_REGBASE)
 template <typename Q, int FLASH_DECODE, int LAYOUT_T, int KV_LAYOUT_T, int TEMPLATE_MODE,
           bool NO_ROPE, bool ADAPTIVE_ADDRESSES>
 __aicore__ inline void DispatchKernelArch22(
@@ -193,11 +199,21 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
                        __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
                        __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {
+#if defined(QSFA_ARCH92)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
 
     TPipe tPipe;
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
-#if (__CCE_AICORE__ == 310)
+#if defined(QSFA_ARCH92)
+    using Q = typename std::conditional<ORIG_DTYPE_QUERY == DT_FLOAT16, half, bfloat16_t>::type;
+    QSFA_OP_IMPL(BaseApi::KvQuantSparseFlashAttentionVllmMla, KvQuantSparseFlashAttentionVllmTilingDataMla,
+        Q, int8_t, float, Q, FLASH_DECODE, PAGE_ATTENTION,
+        static_cast<QSFA_LAYOUT>(LAYOUT_T), static_cast<QSFA_LAYOUT>(KV_LAYOUT_T),
+        static_cast<QSFATemplateMode>(TEMPLATE_MODE), IS_SPLIT_G, TEMPLATE_MODE == A6_NOPE_TEMPLATE, false);
+#elif (__CCE_AICORE__ == 310)
     DispatchKernelDtype310<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, IS_SPLIT_G>(
         query, key, value, sparseIndices, keyScale, valueScale, blocktable,
         actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);

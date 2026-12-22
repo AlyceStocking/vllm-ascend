@@ -130,7 +130,7 @@ __aicore__ inline void ComputeSouterParam(RunParamStr& runParam, const ConstInfo
         if constexpr (IS_SPLIT_G) {
             uint32_t aicIdx = GetBlockIdx();
             if ASCEND_IS_AIV {
-                aicIdx = constInfo.aivIdx >> 1U;
+                aicIdx = constInfo.aivIdx / CV_RATIO;
             }
             runParam.mRealSize =
                 (aicIdx % 2U == 0U) ? (runParam.mRealSize + 1) >> 1 : runParam.mRealSize >> 1;
@@ -138,7 +138,7 @@ __aicore__ inline void ComputeSouterParam(RunParamStr& runParam, const ConstInfo
     }
 
     runParam.cubeMOuterOffset = qsfaCubeSOuterOffset * constInfo.gSize;
-    runParam.halfMRealSize = (runParam.mRealSize + 1) >> 1;
+    runParam.halfMRealSize = (runParam.mRealSize + CV_RATIO - 1) / CV_RATIO;
     runParam.firstHalfMRealSize = runParam.halfMRealSize;
     if (constInfo.subBlockIdx == 0) {
         runParam.mOuterOffset = runParam.cubeMOuterOffset;

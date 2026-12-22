@@ -942,6 +942,14 @@
 #       replace InputBatch with AscendInputBatch.
 #    Future Plan:
 #       remove this patch when vLLM-ascend's make_dummy behavior aligns with vLLM.
+#   2. A6 MRv2: rejection_sampler.gather_draft_sampled and input_batch/model_runner.post_update
+#    Why:
+#       Indirect draft reads can return invalid tokens on A6. The verified A6 path also
+#       updates per-request state using explicit row and column strides.
+#    How:
+#       Install the A6 Triton implementations only on A6 workers with Triton enabled.
+#    Future Plan:
+#       Retire each override after the corresponding upstream kernel passes A6 sampling tests.
 #
 # ** 27. File: worker/patch_model_state.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

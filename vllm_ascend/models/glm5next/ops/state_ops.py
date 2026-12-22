@@ -5,11 +5,32 @@
 import math
 
 import torch
-import torch_npu
+from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.mamba.state_ops import (
+    STATE_COPY_BLOCK_BYTES,
+)
 from vllm_ascend.ops.triton.mamba.state_ops import (
     gather_initial_states as gather_initial_states,
 )
+
+
+@triton.jit
+def _scatter_state_rows(
+    state,
+    src,
+    indices,
+    state_stride,
+    src_stride,
+    index_stride,
+    ROW_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(1)
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    target = tl.load(indices + row * index_stride).to(tl.int64)
+    values = tl.load(src + row.to(tl.int64) * src_stride + offsets, offsets < ROW_SIZE, other=0)
+    tl.store(state + target * state_stride + offsets, values, offsets < ROW_SIZE)
 
 
 def scatter_states(state: torch.Tensor, src: torch.Tensor, indices: torch.Tensor) -> None:
@@ -24,11 +45,15 @@ def scatter_states(state: torch.Tensor, src: torch.Tensor, indices: torch.Tensor
     assert src.shape == (indices.numel(), *state.shape[1:])
     assert indices.dtype in (torch.int32, torch.int64)
     assert state[0].is_contiguous() and src[0].is_contiguous()
-    # Treat each contiguous state as one cache row. These views preserve the
-    # page stride and storage offset without copying the padded state pool.
     row_size = math.prod(state.shape[1:])
-    torch_npu.npu_scatter_nd_update_(
-        state.view(state.shape[0], row_size),
-        indices.unsqueeze(-1),
-        src.view(indices.numel(), row_size),
+    block_size = min(triton.next_power_of_2(row_size), STATE_COPY_BLOCK_BYTES // state.element_size())
+    _scatter_state_rows[(triton.cdiv(row_size, block_size), indices.numel())](
+        state,
+        src,
+        indices,
+        state.stride(0),
+        src.stride(0),
+        indices.stride(0),
+        row_size,
+        block_size,
     )

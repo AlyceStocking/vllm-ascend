@@ -41,6 +41,10 @@ using namespace AscendC::Impl::Detail;
 using namespace regbaseutil;
 using namespace matmul;
 
+#if defined(QSFA_ARCH92)
+#include "qsfa_a6_split_merge.h"
+#endif
+
 namespace BaseApi {
 
 TEMPLATES_DEF
@@ -51,7 +55,10 @@ public:
     /* =================编译期常量的基本块信息================= */
     static constexpr uint32_t s1BaseSize = 64;
     static constexpr uint32_t s2BaseSize = 128;
-    static constexpr uint32_t vec1Srcstride = (s1BaseSize >> 1) + 1;
+    static constexpr uint32_t vectorRows = s1BaseSize / CV_RATIO;
+    static constexpr uint32_t vec1Srcstride = vectorRows + 1;
+    // The shared NZ softmax VF derives its row pitch as (template M / 2) + 1.
+    static constexpr uint32_t softmaxTileM = 2 * vectorRows;
     static constexpr uint32_t dVTemplateType = 512;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
     static constexpr uint32_t dVTemplateTypeInput = NO_ROPE ? 544 : 672;
@@ -60,6 +67,17 @@ public:
 
     // ==================== Functions ======================
     __aicore__ inline QSFAVectorService() {};
+    __aicore__ inline void SetA6Range(uint32_t start, uint32_t part, uint32_t parts, __gm__ float *workspace)
+    {
+        firstSparseColumn = start;
+        splitPart = part;
+        splitRow = parts > 1;
+        peerGm.SetGlobalBuffer(workspace);
+    }
+    using ResultBuffer = Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>;
+    __aicore__ inline void FinishA6(uint32_t launchParts, uint32_t parts, uint32_t part,
+                                    ResultBuffer &scratch, ConstInfo &info);
+
     __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
         CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths)
     {
@@ -170,7 +188,7 @@ private:
     GlobalTensor<uint32_t> kvPhyAddrGm;
 
     TBuf<> commonTBuf; // common的复用空间
-    TQue<QuePosition::VECOUT, 1> stage1OutQue[2]; // 2份表示可能存在pingpong
+    TQue<QuePosition::VECOUT, 1> stage1OutQue[CV_RATIO]; // 2份表示可能存在pingpong
     TQue<QuePosition::VECIN, 2> stage0InQue; // for v0 input, 2份表示可能存在pingpong
     TQue<QuePosition::VECOUT, 2> stage0OutQue; // for v0 output, 2份表示可能存在pingpong
     TBuf<> stage2OutBuf;
@@ -186,6 +204,16 @@ private:
     int64_t qsfaSparseCalSize;
     int64_t sparseS2Start;
     int64_t sparseS2End;
+    uint32_t firstSparseColumn = 0;
+    uint32_t splitPart = 0;
+    bool splitRow = false;
+    GlobalTensor<float> peerGm;
+    uint32_t ownerStatsBank = 0;
+    uint64_t ownerOutputOffset = 0;
+
+    __aicore__ inline void SavePartial(RunInfo &info, LocalTensor<float> &out);
+    __aicore__ inline void MergePartials(uint32_t parts, ResultBuffer &scratch, ConstInfo &info);
+
 };
 
 
@@ -282,7 +310,24 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
     constexpr uint32_t packedStride = NO_ROPE ? 544 : 672;
     int64_t p0 = token0Idx;
     int64_t p1 = token1Idx;
-    if constexpr (!IS_VEC_S2PHYADDR) {
+    if constexpr (CV_RATIO == 1 && isPa) {
+        if (blockSize == 128 && token0Idx >= 0) {
+            const int64_t table = info.boIdx * static_cast<int64_t>(maxBlockNumPerBatch);
+            const int64_t page0 = token0Idx >> 7;
+            const int64_t block0 = blockTableGm.GetValue(table + page0);
+            p0 = (block0 * 128 + (token0Idx & 127)) * packedBytes;
+            if (token1Idx < 0) {
+                CopyInSingleKv(kvInUb, startRow, p0, packedBytes);
+                return 1;
+            }
+            const int64_t page1 = token1Idx >> 7;
+            const int64_t block1 = page1 == page0 ? block0 : blockTableGm.GetValue(table + page1);
+            p1 = (block1 * 128 + (token1Idx & 127)) * packedBytes;
+        } else {
+            p0 = GetkeyOffset(token0Idx, info, ci);
+            p1 = GetkeyOffset(token1Idx, info, ci);
+        }
+    } else if constexpr (!IS_VEC_S2PHYADDR) {
         p0 = GetkeyOffset(token0Idx, info, ci);
         p1 = GetkeyOffset(token1Idx, info, ci);
     }
@@ -454,7 +499,13 @@ __aicore__ inline void AntiquantVFFp8D448(LocalTensor<Q_T>& outputUb, LocalTenso
     __ubuf__ Q_T* ubDstAddr = (__ubuf__ Q_T*)(outputUb.GetPhyAddr());
     __ubuf__ float* ubScaleAddr = (__ubuf__ float*)(inputUb[scaleOffset].GetPhyAddr());
 
-    AntiquantVFImplFp8D448<Q_T, KV_T, NO_ROPE ? 544 : 672>(ubSrcAddr, ubDstAddr, ubScaleAddr, dealRowCount);
+    // Transfer the packed row as bytes and decode only the latent columns as E4M3FN.
+#if defined(QSFA_ARCH92)
+    using LatentType = typename std::conditional<ORIG_DTYPE_KEY == DT_FLOAT8_E4M3FN, fp8_e4m3fn_t, KV_T>::type;
+#else
+    using LatentType = KV_T;
+#endif
+    AntiquantVFImplFp8D448<Q_T, LatentType, NO_ROPE ? 544 : 672>(ubSrcAddr, ubDstAddr, ubScaleAddr, dealRowCount);
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::DequantKv(LocalTensor<Q_T> antiKvTensorAsB16,
@@ -515,7 +566,13 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2Gm(
 TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo)
 {
-    if constexpr (IS_SPLIT_G) {
+    if constexpr (CV_RATIO == 1) {
+        // One AIV gathers the whole S2 tile. G128 shares one gather between adjacent cube cores.
+        const uint32_t first = (runInfo.s2RealSize + 1) / 2;
+        sparseS2Start = IS_SPLIT_G && (constInfo.aivIdx & 1) ? first : 0;
+        sparseS2End = IS_SPLIT_G && !(constInfo.aivIdx & 1) ? first : runInfo.s2RealSize;
+        qsfaSparseCalSize = sparseS2End - sparseS2Start;
+    } else if constexpr (IS_SPLIT_G) {
         uint32_t aicIdx = constInfo.aivIdx >> 1U;
         uint32_t v0S2SizeFirstCore = CeilDiv(runInfo.s2RealSize, 2);
         uint32_t v0S2SizeSecondCore = runInfo.s2RealSize - v0S2SizeFirstCore;
@@ -600,6 +657,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                      qsfaRunInfo.s1oIdx * qsfaConstInfo.sparseBlockCount; // B, S1, N2(1), K
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
+    if constexpr (CV_RATIO == 1) {
+        s2LoopOffset += firstSparseColumn;
+    }
     int64_t maxDealRow = Min(16, qsfaSparseCalSize);
     DataCopyExtParams kvParams{1, NO_ROPE ? 528U : 656U, 0, 0, 0};
     DataCopyPadExtParams<int8_t> kvPadding{true, 0, 16, 0};
@@ -671,7 +731,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1(
     LocalTensor<float> sumUb = this->softmaxSumBuf[runInfo.multiCoreIdxMod2].template Get<float>();
     LocalTensor<float> maxUb = this->softmaxMaxBuf[runInfo.multiCoreIdxMod2].template Get<float>();
     LocalTensor<float> qsfaExpUb = this->softmaxExpBuf[runInfo.taskIdMod2].template Get<T>();
-    int64_t stage1Offset = runInfo.taskIdMod2;
+    int64_t stage1Offset = CV_RATIO == 1 ? 0 : runInfo.taskIdMod2;
     auto stage1CastTensor = this->stage1OutQue[stage1Offset].template AllocTensor<Q_T>();
 
     LocalTensor<T> apiTmpBuffer = this->commonTBuf.template Get<T>();
@@ -710,29 +770,29 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1SoftmaxDispa
 {
     if (runInfo.s2LoopCount == 0) {
         if (likely(runInfo.s2RealSize == 128)) { // s2RealSize等于128分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
+            ProcessVec1Vf<T, Q_T, false, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize, runInfo.s2RealSize,
                 static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         } else if (runInfo.s2RealSize <= 64) { // s2RealSize小于等于64分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
+            ProcessVec1Vf<T, Q_T, false, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize, runInfo.s2RealSize,
                 static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         } else if (runInfo.s2RealSize < 128) { // s2RealSize小于128分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
+            ProcessVec1Vf<T, Q_T, false, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
                 runInfo.s2RealSize, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         }
     } else {
         if (likely(runInfo.s2RealSize == 128)) { // s2RealSize等于128分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
+            ProcessVec1Vf<T, Q_T, true, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
                 runInfo.s2RealSize, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         } else if (runInfo.s2RealSize <= 64) { // s2RealSize小于等于64分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
+            ProcessVec1Vf<T, Q_T, true, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
                 runInfo.s2RealSize, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         } else if (runInfo.s2RealSize < 128) { // s2RealSize小于128分档, VF内常量化减少if判断
-            ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
+            ProcessVec1Vf<T, Q_T, true, softmaxTileM, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
                 stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
                 runInfo.s2RealSize, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
         }
@@ -782,6 +842,13 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec2(
                 vec2ResUb, vec2ResUb, sumUb, runInfo.vec2MRealSize, qsfaDTemplateAlign64, 1.0);
         }
 
+        if constexpr (CV_RATIO == 1) {
+            if (splitRow) {
+                SavePartial(runInfo, vec2ResUb);
+                SetFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
+                return;
+            }
+        }
         this->CopyOutAttentionOut(runInfo, constInfo, vec2ResUb, 0, qsfaVec2CalcSize);
         if (returnSoftmaxLse) {
             // A5 MLA has one KV head. LSE is [N2=1, T, query_heads].
@@ -799,6 +866,93 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec2(
     }
     SetFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
 }
+
+#if defined(QSFA_ARCH92)
+TEMPLATES_DEF_NO_DEFAULT
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::SavePartial(RunInfo &info, LocalTensor<float> &out)
+{
+    if (splitPart == 0) {
+        ownerStatsBank = info.multiCoreIdxMod2;
+        ownerOutputOffset = info.attentionOutOffset;
+        return;
+    }
+    const uint32_t slot = (splitPart - 1) * qsfa_a6::SLOT_FLOATS;
+    const uint32_t stats = slot + qsfa_a6::PARTIAL_VALUES;
+    SetFlag<HardEvent::V_MTE3>(vToMte3Id[0]);
+    WaitFlag<HardEvent::V_MTE3>(vToMte3Id[0]);
+    DataCopy(peerGm[slot], out, qsfa_a6::PARTIAL_VALUES);
+    DataCopy(peerGm[stats], softmaxMaxBuf[info.multiCoreIdxMod2].template Get<float>(), qsfa_a6::HEADS);
+    DataCopy(peerGm[stats + qsfa_a6::HEADS], softmaxSumBuf[info.multiCoreIdxMod2].template Get<float>(),
+             qsfa_a6::HEADS);
+}
+
+TEMPLATES_DEF_NO_DEFAULT
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::MergePartials(uint32_t parts, ResultBuffer &scratch,
+                                                                      ConstInfo &info)
+{
+    constexpr auto heads = qsfa_a6::HEADS;
+    auto stage1 = stage1OutQue[0].template AllocTensor<Q_T>();
+    auto stats = stage1.template ReinterpretCast<float>();
+    auto output = stage2OutBuf.template Get<float>();
+    auto remote = scratch.template GetTensor<float>();
+    DataCopy(stats, softmaxMaxBuf[ownerStatsBank].template Get<float>(), heads);
+    DataCopy(stats[heads], softmaxSumBuf[ownerStatsBank].template Get<float>(), heads);
+    for (uint32_t p = 1; p < parts; ++p) {
+        const uint32_t offset = (p - 1) * qsfa_a6::SLOT_FLOATS + qsfa_a6::PARTIAL_VALUES;
+        DataCopy(stats[2 * p * heads], peerGm[offset], 2 * heads);
+    }
+    PipeBarrier<PIPE_ALL>();
+    auto weights = reinterpret_cast<__ubuf__ float *>(stats.GetPhyAddr());
+    if (parts == 4) {
+        qsfa_a6::ComputeBalancedMergeWeights<4>(weights);
+    } else {
+        qsfa_a6::ComputeBalancedMergeWeights<2>(weights);
+    }
+    PipeBarrier<PIPE_ALL>();
+    auto dst = reinterpret_cast<__ubuf__ float *>(output.GetPhyAddr());
+    auto src = reinterpret_cast<__ubuf__ float *>(remote.GetPhyAddr());
+    for (uint32_t p = 1; p < parts; ++p) {
+        DataCopy(remote, peerGm[(p - 1) * qsfa_a6::SLOT_FLOATS], qsfa_a6::PARTIAL_VALUES);
+        PipeBarrier<PIPE_ALL>();
+        if (p == 1) {
+            qsfa_a6::MergePeer<true>(dst, src, weights, weights + heads);
+        } else {
+            qsfa_a6::MergePeer<false>(dst, src, weights, weights + p * heads);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+    if (returnSoftmaxLse) {
+        const uint64_t offset = ownerOutputOffset / qsfa_a6::VALUE_DIM;
+        DataCopy(softmaxMaxGm[offset], stats[parts * heads], heads);
+        DataCopy(softmaxSumGm[offset], stats[(parts + 1) * heads], heads);
+    }
+    RunInfo result{};
+    result.attentionOutOffset = ownerOutputOffset;
+    result.vec2MRealSize = heads;
+    Bmm2DataCopyOut(result, info, output, 0, qsfa_a6::PARTIAL_VALUES);
+    PipeBarrier<PIPE_ALL>();
+    stage1OutQue[0].FreeTensor(stage1);
+}
+
+TEMPLATES_DEF_NO_DEFAULT
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::FinishA6(uint32_t launchParts, uint32_t parts,
+                                                                 uint32_t part, ResultBuffer &scratch, ConstInfo &info)
+{
+    WaitFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
+    if (launchParts > 1) {
+        // The launch-wide decision includes idle cores, graph padding and empty sparse rows.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll();
+        if (splitRow && part == 0) {
+            MergePartials(parts, scratch, info);
+        }
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        tPipe->ReleaseEventID<HardEvent::V_MTE3>(vToMte3Id[i]);
+        tPipe->ReleaseEventID<HardEvent::MTE3_V>(mte3ToVId[i]);
+    }
+}
+#endif
 
 TEMPLATES_DEF_NO_DEFAULT
 template <typename VEC2_RES_T>
@@ -883,7 +1037,8 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOutputSingleCore(Co
 
     if (coreNum != 0) {
         uint64_t singleCoreSize = (totalOutputSize + (CV_RATIO * coreNum) - 1) / (CV_RATIO * coreNum);
-        uint64_t tailSize = totalOutputSize - constInfo.aivIdx * singleCoreSize;
+        const uint64_t begin = constInfo.aivIdx * singleCoreSize;
+        uint64_t tailSize = begin < totalOutputSize ? totalOutputSize - begin : 0;
         uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
         if (singleInitOutputSize > 0) {
             matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[constInfo.aivIdx * singleCoreSize], singleInitOutputSize, 0);
@@ -968,7 +1123,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (16 + 1) * sizeof(Q_T));
 
     tPipe->InitBuffer(stage1OutQue[0], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
-    tPipe->InitBuffer(stage1OutQue[1], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
+    if constexpr (CV_RATIO == 2) {
+        tPipe->InitBuffer(stage1OutQue[1], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
+    }
     tPipe->InitBuffer(stage2OutBuf, (s1BaseSize / CV_RATIO) * qsfaDTemplateAlign64 * sizeof(T));
 
     mte3ToVId[0] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
@@ -977,7 +1134,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     vToMte3Id[0] = GetTPipePtr()->AllocEventID<HardEvent::V_MTE3>();
     vToMte3Id[1] = GetTPipePtr()->AllocEventID<HardEvent::V_MTE3>();
     SetFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
-    SetFlag<HardEvent::MTE3_V>(mte3ToVId[1]);
+    if constexpr (CV_RATIO == 2) {
+        SetFlag<HardEvent::MTE3_V>(mte3ToVId[1]);
+    }
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitCubeVecSharedParams(

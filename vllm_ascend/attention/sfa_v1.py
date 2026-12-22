@@ -360,7 +360,8 @@ class SparseMLAMetadataState:
         if block_size <= 0 or block_size % kernel_block_size:
             raise ValueError("Sparse MLA block size must be a positive multiple of the SFA kernel block size.")
         self.split = block_size // kernel_block_size
-        self.use_smla = get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        family = get_current_hardware_profile().device_adaptor_family
+        self.use_smla = family in (DeviceAdaptorFamily.FP8_OPTIMIZED, DeviceAdaptorFamily.A6)
         if self.use_smla:
             config = get_ascend_config()
             self.use_smla = not (config.enable_sparse_sfa_c8 or config.enable_sparse_sfa_turboquant)
@@ -410,7 +411,8 @@ class SparseMLAMetadataState:
             # operator buffers, and keep it for this state's lifetime.
             self.sinks = torch.full(
                 (self.num_heads,),
-                SMLA_DEFAULT_SINK_VALUE,
+                # GLM has no learned sink. Keep padded A6 rows finite without adding mass to valid rows.
+                torch.finfo(torch.float32).min if family == DeviceAdaptorFamily.A6 else SMLA_DEFAULT_SINK_VALUE,
                 dtype=torch.float32,
                 device=device,
             )

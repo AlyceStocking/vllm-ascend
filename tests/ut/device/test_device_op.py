@@ -7,7 +7,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import A5DeviceAdaptor, A6DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -695,3 +695,19 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+def test_a6_moe_unpermute_preserves_nonlocal_routes():
+    # Only row zero belongs to this rank. The inactive output may contain NaN.
+    tokens = torch.tensor([[2.0], [float("nan")]], dtype=torch.bfloat16)
+    indices = torch.tensor([0, -1], dtype=torch.int32)
+    probs = torch.tensor([[1.0, 0.0]], dtype=torch.bfloat16)
+    with mock.patch.object(torch_npu, "npu_moe_token_unpermute", create=True) as unpermute:
+        result = A6DeviceAdaptor.npu_moe_token_unpermute(tokens, indices, probs)
+
+    assert result is unpermute.return_value
+    unpermute.assert_called_once()
+    args = unpermute.call_args.kwargs
+    assert args["permuted_tokens"] is tokens
+    assert args["probs"] is probs
+    assert args["sorted_indices"].tolist() == [0, -1]

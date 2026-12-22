@@ -3304,8 +3304,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "float scale, Tensor? actual_seq_lengths_kv=None) -> Tensor");
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_hy4_kv_quant_sparse_flash_attention);
 
-#ifndef ASCEND_PLATFORM_960
-    // A6: QSFA custom op is not built (csrc/build_aclnn.sh); served by CANN delivered op.
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"
         "                                    Tensor sparse_indices, float scale_value, *,"
@@ -3329,7 +3327,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
-#endif
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(

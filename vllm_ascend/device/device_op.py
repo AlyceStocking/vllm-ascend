@@ -764,8 +764,11 @@ class BaseDeviceAdaptor:
         else:
             return result[0]
 
-    @staticmethod
+    _use_custom_packed_qsfa = False
+
+    @classmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(
+        cls,
         sfa_impl,
         ql_nope: torch.Tensor,
         q_pe: torch.Tensor | None,
@@ -813,11 +816,20 @@ class BaseDeviceAdaptor:
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
-        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
+        # A6 GLM needs the in-tree NoPE kernel and the matching packed RoPE64 variant.
+        # Keep Kimi on its existing path, including its DCP LSE handling.
+        custom_packed = (
+            cls._use_custom_packed_qsfa
+            and not sfa_impl.is_kimi_k31
+            and rope_head_dim in (0, 64)
+            and kv.dtype in (torch.int8, torch.float8_e4m3fn)
+        )
+        if custom_packed or use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             kv_quant_sparse_flash_attention = (
                 _dsa_cann_ops().kv_quant_sparse_flash_attention
-                if get_current_hardware_profile().supports(
+                if not custom_packed
+                and get_current_hardware_profile().supports(
                     HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED
                 )
                 else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
@@ -1691,9 +1703,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         in-tree ``indexer_compress_epilog_v2``. Returns (kv, None) to signal Part3 is a no-op."""
         if kv is None:
             return None, None
-        A5DeviceAdaptor._scatter_indexer_kv(
-            kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
-        )
+        A5DeviceAdaptor._scatter_indexer_kv(kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping)
         return kv, None
 
     @staticmethod
@@ -2296,12 +2306,14 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     ``npu_scatter_nd_update_sk`` calls, which the A6 host stack rejects
     (``updates dtype DT_INT8``) and which would also leave the fp8 cache empty.
 
-    FP8 preparation delegates to A5; both BF16 and FP8 indexers and sparse
-    attention use the delivered CANN 9.3 operators via ``dsa_cann_ops``. MoE
+    FP8 preparation delegates to A5. DSA uses the delivered CANN 9.3
+    operators, while packed GLM attention uses the custom QSFA kernel. MoE
     unpermute preserves the invalid routing indices used by CANN. Other
     operations retain the base behaviour, including the weight layouts
     validated with the A6 kernels.
     """
+
+    _use_custom_packed_qsfa = True
 
     @staticmethod
     def npu_moe_init_routing(
@@ -2431,9 +2443,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         resolved = [cann_ops.ot_op(name) for name in names]
         missing = [name for name, op in zip(names, resolved) if op is None]
         if missing:
-            raise RuntimeError(
-                f"Delivered cann_ops_transformer ops unavailable on A6: {missing}."
-            )
+            raise RuntimeError(f"Delivered cann_ops_transformer ops unavailable on A6: {missing}.")
         return tuple(resolved)
 
     @staticmethod
@@ -2593,9 +2603,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # A6 shares A5's chunk32/chunk64 metadata selection contract.
-        return A5DeviceAdaptor.fla_gdn_prefill(
-            q, k, v, g, beta, initial_state, scale, prebuilt_meta, fused_fwd
-        )
+        return A5DeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, initial_state, scale, prebuilt_meta, fused_fwd)
 
     # --- decode metadata for the compressed cache ---
 

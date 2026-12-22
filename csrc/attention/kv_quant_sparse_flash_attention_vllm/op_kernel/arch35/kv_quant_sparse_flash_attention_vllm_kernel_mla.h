@@ -95,7 +95,11 @@ private:
     static constexpr uint32_t PRELOAD_NUM = 2;
     /* 核间通道 */
     BufferManager<BufferType::UB> ubBufferManager;
-    BuffersPolicyDB<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> bmm1Buffers;
+    // A6 stores all 64 G rows in one QK slot; A5 stores 32 rows in each of two slots.
+    using QkSlots = typename std::conditional<CV_RATIO == 1,
+        BuffersPolicySingleBuffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>,
+        BuffersPolicyDB<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>>::type;
+    QkSlots bmm1Buffers;
     BuffersPolicySingleBuffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> bmm2Buffers;
     BufferManager<BufferType::GM> gmBufferManager;
 
@@ -110,6 +114,10 @@ private:
     GlobalTensor<int32_t> actualSeqLengthsQGm;
     GlobalTensor<int32_t> sparseIndicesGm;
     uint32_t usedCoreNum = 0U;
+    uint32_t decodeParts = 1;
+    uint32_t rowParts = 1;
+    uint32_t partIdx = 0;
+    __gm__ float *peerWorkspace = nullptr;
 
     /* workspace 空间 */
     BuffersPolicy3buff<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> v0ResGmBuffers;
@@ -141,13 +149,13 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     TPipe *tPipe)
 {
     fa_base_matmul::idCounterNum = 0;
-    constInfo.subBlockIdx = GetSubBlockIdx();
+    constInfo.subBlockIdx = CV_RATIO == 1 ? 0 : GetSubBlockIdx();
     if ASCEND_IS_AIC {
         this->aicIdx = GetBlockIdx();
         constInfo.aivIdx = 0;
     } else {
         constInfo.aivIdx = GetBlockIdx();
-        this->aicIdx = constInfo.aivIdx >> 1;
+        this->aicIdx = constInfo.aivIdx / CV_RATIO;
         this->tilingData = tiling;
     }
 
@@ -183,6 +191,14 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
     this->InitGlobalBuffer(query, key, value, sparseIndices, blockTable, actualSeqLengthsQ, actualSeqLengths,
         workspace, tiling, tPipe); // gm设置
+    if constexpr (CV_RATIO == 1 && isPa && !IS_SPLIT_G && LAYOUT_T == QSFA_LAYOUT::TND) {
+        decodeParts = qsfa_a6::LaunchParts(constInfo.s1Size, GetBlockNum(), constInfo.gSize, constInfo.sparseBlockCount);
+        partIdx = aicIdx % decodeParts;
+        if (decodeParts > 1) {
+            peerWorkspace = reinterpret_cast<__gm__ float *>(workspace) +
+                qsfa_a6::PeerOffset(aicIdx / decodeParts, decodeParts);
+        }
+    }
     this->InitCalcParamsEach();
     if ASCEND_IS_AIV {
         if constexpr (IS_VEC_S2PHYADDR) {
@@ -222,6 +238,23 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     uint32_t actBatchS2 = 1;
     uint32_t coreNum = GetBlockNum(); // G128时相邻两个cube核处理一个s1，coreNum减半
     uint32_t currCoreIdx = aicIdx;
+    if constexpr (CV_RATIO == 1 && LAYOUT_T == QSFA_LAYOUT::TND && !IS_SPLIT_G) {
+        const uint32_t rows = constInfo.bSize == 0 ? 0 : actualSeqQlenAddr[constInfo.bSize - 1];
+        const uint32_t groups = coreNum / decodeParts;
+        usedCoreNum = Min(rows, groups) * decodeParts;
+        if (aicIdx >= usedCoreNum) {
+            return;
+        }
+        const auto range = qsfa_a6::AssignRows(rows, groups, aicIdx / decodeParts);
+        const uint32_t last = range.first + range.count - 1;
+        constInfo.bN2Start = qsfa_a6::FindBatch(actualSeqQlenAddr, constInfo.bSize, range.first);
+        constInfo.bN2End = qsfa_a6::FindBatch(actualSeqQlenAddr, constInfo.bSize, last);
+        constInfo.gS1Start = range.first - (constInfo.bN2Start == 0 ? 0 : actualSeqQlenAddr[constInfo.bN2Start - 1]);
+        constInfo.gS1End = last - (constInfo.bN2End == 0 ? 0 : actualSeqQlenAddr[constInfo.bN2End - 1]);
+        constInfo.s2Start = 0;
+        constInfo.s2End = 0;
+        return;
+    }
 
     if constexpr (IS_SPLIT_G) {
         currCoreIdx = currCoreIdx >> 1;
@@ -396,16 +429,17 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
 {
     uint32_t mm1ResultSize = constInfo.s1BaseSize / CV_RATIO * constInfo.s2BaseSize * sizeof(T);
     uint32_t mm2ResultSize = constInfo.s1BaseSize / CV_RATIO * 512 * sizeof(T);
-    ubBufferManager.Init(pipe, mm1ResultSize * 2 + mm2ResultSize);
+    ubBufferManager.Init(pipe, mm1ResultSize * CV_RATIO + mm2ResultSize);
 
     bmm1Buffers.Init(ubBufferManager, mm1ResultSize);
-    bmm1Buffers.Get().SetCrossCoreID(crossCoreSyncBufId, crossCoreSyncBufId);
-    crossCoreSyncBufId++;
-    bmm1Buffers.Get().SetCrossCoreID(crossCoreSyncBufId, crossCoreSyncBufId);
-    crossCoreSyncBufId++;
+    for (uint32_t slot = 0; slot < CV_RATIO; ++slot) {
+        bmm1Buffers.Get().SetCrossCoreID(crossCoreSyncBufId, crossCoreSyncBufId);
+        ++crossCoreSyncBufId;
+    }
     if ASCEND_IS_AIV {
-        bmm1Buffers.Get().SetCrossCore();
-        bmm1Buffers.Get().SetCrossCore();
+        for (uint32_t slot = 0; slot < CV_RATIO; ++slot) {
+            bmm1Buffers.Get().SetCrossCore();
+        }
     }
 
     bmm2Buffers.Init(ubBufferManager, mm2ResultSize);
@@ -525,6 +559,16 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 
     ProcessMainLoop();
+    if constexpr (CV_RATIO == 1) {
+        if ASCEND_IS_AIV {
+            vecBlock.FinishA6(decodeParts, rowParts, partIdx, bmm2Buffers.Get(), constInfo);
+        } else {
+            // Consume the initial QK/PV credits even on idle pairs before graph replay.
+            bmm1Buffers.Get().WaitCrossCore();
+            bmm2Buffers.Get().WaitCrossCore();
+            cubeBlock.ReleaseA6Buffers();
+        }
+    }
 }
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -615,17 +659,18 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
                         queryOffset = (runParam.boIdx == 0 ? 0 : actualSeqQlenAddr[runParam.boIdx - 1]) + runParam.s1oIdx;
                     }
                     const uint64_t offset = queryOffset * constInfo.sparseBlockCount;
-                    int64_t lo = runParam.s2LineEndIdx;
-                    // Avoid the binary search for the common unpadded case.
-                    if (lo > 0 && sparseIndicesGm.GetValue(offset + lo - 1) < 0) {
-                        int64_t hi = lo;
-                        lo = 0;
-                        while (lo < hi) {
-                            const int64_t mid = lo + (hi - lo) / 2;
-                            if (sparseIndicesGm.GetValue(offset + mid) >= 0) {
-                                lo = mid + 1;
-                            } else {
-                                hi = mid;
+                    int64_t lo = qsfa_a6::ValidPrefix(sparseIndicesGm, offset, runParam.s2LineEndIdx);
+                    if constexpr (CV_RATIO == 1) {
+                        if (decodeParts > 1 && lo > 0) {
+                            const auto range = qsfa_a6::SplitRow(lo, decodeParts, partIdx);
+                            rowParts = range.parts;
+                            if (range.first == range.end) {
+                                continue;
+                            }
+                            const uint32_t start = range.first * qsfa_a6::TILE;
+                            lo = Min<int64_t>(lo, range.end * qsfa_a6::TILE) - start;
+                            if ASCEND_IS_AIV {
+                                vecBlock.SetA6Range(start, partIdx, rowParts, peerWorkspace);
                             }
                         }
                     }
@@ -634,7 +679,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
                     runParam.s2LoopEndIdx = runParam.kvLoopEndIdx;
                     s2NoNeedCalc = lo == 0;
                     if ASCEND_IS_AIV {
-                        if (s2NoNeedCalc) {
+                        if (s2NoNeedCalc && partIdx == 0) {
                             this->vecBlock.ClearEmptyQueryOutput(runParam, this->constInfo);
                         }
                     }

@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+
 FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
@@ -251,6 +254,7 @@ def _build_keypool_metadata_kernel(
     BLOCK: tl.constexpr,
     REQUESTS: tl.constexpr,
     COLUMNS: tl.constexpr,
+    SCALAR_GATHER: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     q0 = tl.load(raw_query + row * QUERY_STRIDE, row <= n, other=0)
@@ -314,39 +318,73 @@ def _build_keypool_metadata_kernel(
         tl.store(starts + row, start, row < n)
         tl.store(tails + row, raw_len % POOL, row < n)
         tl.store(offsets + row, start % POOL, row < n)
-        # Invert request pool counts to locate each compact output's boundary
-        # token directly; evicted slots still occupy their CANN output row.
-        prefix = tl.full((), 0, tl.int32)
         compact_address = tl.full((BLOCK,), -1, tl.int64)
-        for request_start in range(0, n, REQUESTS):
-            req = request_start + tl.arange(0, REQUESTS)
-            begin = tl.load(raw_query + req * QUERY_STRIDE, req < n, other=0)
-            finish = tl.load(raw_query + (req + 1) * QUERY_STRIDE, req < n, other=0)
-            begin = tl.minimum(tl.where(begin < 0, actual, begin), actual)
-            finish = tl.minimum(tl.where(finish < 0, actual, finish), actual)
-            total = tl.load(raw_lengths + req * SEQ_STRIDE, req < n, other=0)
-            first = total - (finish - begin)
-            count = total // POOL - first // POOL
-            inclusive = prefix + tl.cumsum(count, 0)
-            prior = inclusive - count
-            match = (req[None, :] < n) & (row[:, None] >= prior[None, :]) & (row[:, None] < inclusive[None, :])
-            boundary = begin[None, :] + POOL - first[None, :] % POOL - 1 + (row[:, None] - prior[None, :]) * POOL
-            token = tl.sum(tl.where(match, boundary, 0), 1)
-            valid = tl.sum(match.to(tl.int32), 1) > 0
-            pool_slot = tl.load(
-                raw_slots + token * SLOT_STRIDE, valid & (token < source) & (row < pooled_rows), other=-1
-            ).to(tl.int64)
-            address = pool_slot // LOGICAL * (LOGICAL // POOL) + pool_slot % LOGICAL // POOL
-            compact_address = tl.where(valid & (pool_slot >= 0), address, compact_address)
-            prefix += tl.sum(count, 0)
+        if not SCALAR_GATHER:
+            # Invert request pool counts to locate each compact output's boundary
+            # token directly; evicted slots still occupy their CANN output row.
+            prefix = tl.full((), 0, tl.int32)
+            for request_start in range(0, n, REQUESTS):
+                req = request_start + tl.arange(0, REQUESTS)
+                begin = tl.load(raw_query + req * QUERY_STRIDE, req < n, other=0)
+                finish = tl.load(raw_query + (req + 1) * QUERY_STRIDE, req < n, other=0)
+                begin = tl.minimum(tl.where(begin < 0, actual, begin), actual)
+                finish = tl.minimum(tl.where(finish < 0, actual, finish), actual)
+                total = tl.load(raw_lengths + req * SEQ_STRIDE, req < n, other=0)
+                first = total - (finish - begin)
+                count = total // POOL - first // POOL
+                inclusive = prefix + tl.cumsum(count, 0)
+                prior = inclusive - count
+                match = (req[None, :] < n) & (row[:, None] >= prior[None, :]) & (row[:, None] < inclusive[None, :])
+                boundary = begin[None, :] + POOL - first[None, :] % POOL - 1 + (row[:, None] - prior[None, :]) * POOL
+                token = tl.sum(tl.where(match, boundary, 0), 1)
+                valid = tl.sum(match.to(tl.int32), 1) > 0
+                pool_slot = tl.load(
+                    raw_slots + token * SLOT_STRIDE, valid & (token < source) & (row < pooled_rows), other=-1
+                ).to(tl.int64)
+                address = pool_slot // LOGICAL * (LOGICAL // POOL) + pool_slot % LOGICAL // POOL
+                compact_address = tl.where(valid & (pool_slot >= 0), address, compact_address)
+                prefix += tl.sum(count, 0)
         tl.store(compact + row + 1, compact_address, row < pooled_rows)
         if tl.program_id(0) == 0:
             tl.store(compact, -1)
 
 
+@triton.jit(do_not_specialize=["pooled_rows", "tokens"])
+def _resolve_pool_slots_kernel(
+    compact,
+    slots,
+    query,
+    starts,
+    lengths,
+    pooled_rows,
+    tokens,
+    POOL: tl.constexpr,
+    LANES: tl.constexpr,
+    REQUESTS: tl.constexpr,
+):
+    # A6 loses lanes on an indirect vector load. Assign each request a
+    # disjoint output range and read its pool boundaries with scalar loads.
+    req = tl.program_id(0) // LANES
+    lane = tl.program_id(0) % LANES
+    prefix = tl.full((), 0, tl.int64)
+    for offset in range(0, req, REQUESTS):
+        ids = offset + tl.arange(0, REQUESTS)
+        ends = tl.load(lengths + ids, ids < req, other=0).to(tl.int32)
+        begin = tl.load(starts + ids, ids < req, other=0)
+        prefix += tl.sum(ends - begin // POOL, 0).to(tl.int64)
+    start = tl.load(starts + req)
+    first = tl.load(query + req) + POOL - 1 - start % POOL
+    count = tl.load(lengths + req).to(tl.int32) - start // POOL
+    for k in range(lane, count, LANES):
+        token = first + k * POOL
+        slot = tl.load(slots + token, (token >= 0) & (token < tokens), other=-1)
+        tl.store(compact + 1 + prefix + k, slot, prefix + k < pooled_rows)
+
+
 def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
     n = common.num_reqs
     pooled = min(tokens, tokens // ratio + n)
+    scalar_gather = get_ascend_device_type() == AscendDeviceType.A6
     # Fully padded buckets can have empty source tensors. Keep masked input
     # pointers backed by allocated storage without adding a device operation.
     source_positions = common.positions if source else buffers.positions
@@ -395,7 +433,23 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
         block,
         METADATA_REQUEST_BLOCK,
         1,
+        scalar_gather,
     )
+    if scalar_gather and pooled and n:
+        lanes = max(1, METADATA_PROGRAMS // triton.next_power_of_2(n))
+        _resolve_pool_slots_kernel[(n * lanes,)](
+            buffers.pooled_slot_mapping,
+            buffers.slot_mapping,
+            buffers.query_start_loc,
+            buffers.start_pos,
+            buffers.seq_lens,
+            pooled,
+            tokens,
+            ratio,
+            lanes,
+            METADATA_REQUEST_BLOCK,
+            num_warps=1,
+        )
     return (
         buffers.positions[:tokens],
         buffers.slot_mapping[:tokens],
@@ -408,6 +462,53 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio):
     )
 
 
+@triton.jit(do_not_specialize=["actual", "width"])
+def _a6_spec_tail_kernel(
+    query,
+    lengths,
+    positions,
+    slots,
+    pages,
+    history,
+    writes,
+    retained,
+    actual,
+    width,
+    QUERY_STRIDE: tl.constexpr,
+    SEQ_STRIDE: tl.constexpr,
+    POS_STRIDE: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    POOL: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+):
+    # As with the pooled slot lookup, A6 requires scalar indirect reads.
+    # Keep one program per request and emit the history and rollback window together.
+    req = tl.program_id(0)
+    begin = tl.load(query + req * QUERY_STRIDE)
+    end = tl.load(query + (req + 1) * QUERY_STRIDE)
+    begin = tl.minimum(tl.where(begin < 0, actual, begin), actual)
+    end = tl.minimum(tl.where(end < 0, actual, end), actual)
+    start = tl.load(lengths + req * SEQ_STRIDE) - (end - begin)
+    page = tl.load(pages + req * PAGE_STRIDE).to(tl.int64)
+    base = tl.maximum(page, 0) * PAGE_ROWS
+    for col in tl.static_range(POOL):
+        tl.store(history + req * POOL + col, base + (start - start % POOL + col) % CAPACITY)
+    for col in range(width):
+        source = end - width + col
+        safe = tl.maximum(source, 0)
+        tl.store(retained + req * width + col, safe.to(tl.int64))
+        valid = (source >= begin) & (safe < actual) & (page >= 0)
+        # Circular tail caches have positions and pages but no token slot mapping.
+        if slots is not None:
+            slot = tl.load(slots + safe * SLOT_STRIDE, valid, other=-1)
+            valid = valid & (slot >= 0)
+        pos = tl.load(positions + safe * POS_STRIDE, valid, other=0).to(tl.int64)
+        address = tl.where(valid, base + pos % CAPACITY, -1)
+        tl.store(writes + req * width + col, address)
+
+
 def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers, *, use_slot_mapping=True):
     n = common.num_reqs
     width = retained_width or pool
@@ -416,6 +517,35 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
     state = buffers["state"].view(-1)[: n * width].view(n, width)
     retained = buffers["retained"].view(-1)[: n * width].view(n, width) if retained_width else None
     slot_mapping = common.slot_mapping if use_slot_mapping else None
+    if retained_width and n and get_ascend_device_type() == AscendDeviceType.A6:
+        _a6_spec_tail_kernel[(n,)](
+            common.query_start_loc,
+            common.seq_lens,
+            common.positions,
+            slot_mapping,
+            common.block_table_tensor,
+            history,
+            writes,
+            retained,
+            common.num_actual_tokens,
+            width,
+            common.query_start_loc.stride(0),
+            common.seq_lens.stride(0),
+            common.positions.stride(0),
+            slot_mapping.stride(0) if slot_mapping is not None else 0,
+            common.block_table_tensor.stride(0),
+            pool,
+            capacity,
+            page_rows,
+            num_warps=1,
+        )
+        return SimpleNamespace(
+            history_indices=history,
+            write_indices=writes,
+            state_indices=state,
+            retained_indices=retained,
+            page_rows=page_rows,
+        )
     _build_keypool_metadata_kernel[(triton.cdiv(n + 1, METADATA_MIN_BLOCK),)](
         common.query_start_loc,
         common.seq_lens,
@@ -456,6 +586,7 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         METADATA_MIN_BLOCK,
         1,
         triton.next_power_of_2(max(pool, capacity)),
+        False,
     )
     return SimpleNamespace(
         history_indices=history,

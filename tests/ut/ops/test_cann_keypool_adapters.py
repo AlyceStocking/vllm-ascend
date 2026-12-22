@@ -17,9 +17,15 @@ def mock_triton_launch_config(monkeypatch):
     monkeypatch.setattr(adapters, "triton", triton)
 
 
-@pytest.mark.parametrize("retained_width", [0, 3])
-def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch, retained_width):
+@pytest.mark.parametrize("device", [adapters.AscendDeviceType.A5, adapters.AscendDeviceType.A6])
+@pytest.mark.parametrize("retained_width,use_slots", [(0, True), (3, True), (3, False)])
+def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch, retained_width, use_slots, device):
     launch = MagicMock()
+    resolve = MagicMock()
+    spec_tail = MagicMock()
+    monkeypatch.setattr(adapters, "_a6_spec_tail_kernel", spec_tail)
+    monkeypatch.setattr(adapters, "get_ascend_device_type", lambda: device)
+    monkeypatch.setattr(adapters, "_resolve_pool_slots_kernel", resolve)
     monkeypatch.setattr(adapters, "_build_keypool_metadata_kernel", launch)
     common = SimpleNamespace(
         num_reqs=2,
@@ -53,10 +59,24 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
     assert args[1] is common.seq_lens
     assert args[2] is common.positions
     assert args[3] is common.slot_mapping
+    if device == adapters.AscendDeviceType.A6:
+        resolve.__getitem__.return_value.assert_called_once()
+        gather_args = resolve.__getitem__.return_value.call_args.args
+        assert gather_args[0] is buffers.pooled_slot_mapping
+        assert gather_args[1] is buffers.slot_mapping
+    else:
+        resolve.__getitem__.assert_not_called()
     tail_buffers = {name: torch.empty(2, 7, dtype=torch.int64) for name in ("history", "writes", "state", "retained")}
     tail_buffers["history"] = torch.empty(2, 4, dtype=torch.int64)
-    tail = adapters.build_tail_inputs(common, 4, 7, 80, retained_width, tail_buffers)
-    assert launch.__getitem__.return_value.call_count == 2
+    if not use_slots:
+        del common.slot_mapping
+    tail = adapters.build_tail_inputs(common, 4, 7, 80, retained_width, tail_buffers, use_slot_mapping=use_slots)
+    if retained_width and device == adapters.AscendDeviceType.A6:
+        spec_tail.__getitem__.return_value.assert_called_once()
+        assert launch.__getitem__.return_value.call_count == 1
+    else:
+        spec_tail.__getitem__.assert_not_called()
+        assert launch.__getitem__.return_value.call_count == 2
     assert tail.page_rows == 80
     assert tail.history_indices.shape == (2, 4)
     assert tail.history_indices.data_ptr() == tail_buffers["history"].data_ptr()
@@ -70,16 +90,27 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
         assert tail.retained_indices.data_ptr() == tail_buffers["retained"].data_ptr()
     else:
         assert tail.retained_indices is None
-    args = launch.__getitem__.return_value.call_args.args
+    scalar_tail = retained_width and device == adapters.AscendDeviceType.A6
+    args = (spec_tail if scalar_tail else launch).__getitem__.return_value.call_args.args
     assert args[0] is common.query_start_loc
     assert args[2] is common.positions
-    assert args[26] == common.positions.stride(0)
+    assert args[3] is (common.slot_mapping if use_slots else None)
     assert args[4] is common.block_table_tensor
-    assert args[15] is tail.history_indices
-    assert args[16] is tail.write_indices
-    assert args[17] is tail.state_indices
-    assert args[18] is tail.retained_indices
-    assert args[30:35] == (4, 7, 80, width, True)
+    if scalar_tail:
+        assert args[5] is tail.history_indices
+        assert args[6] is tail.write_indices
+        assert args[7] is tail.retained_indices
+        assert args[8:10] == (common.num_actual_tokens, width)
+        assert args[12] == common.positions.stride(0)
+        assert args[13] == (common.slot_mapping.stride(0) if use_slots else 0)
+        assert args[15:18] == (4, 7, 80)
+    else:
+        assert args[26] == common.positions.stride(0)
+        assert args[15] is tail.history_indices
+        assert args[16] is tail.write_indices
+        assert args[17] is tail.state_indices
+        assert args[18] is tail.retained_indices
+        assert args[30:35] == (4, 7, 80, width, True)
 
 
 @pytest.mark.parametrize("use_output_buffer", [False, True])

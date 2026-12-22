@@ -235,6 +235,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
     CUSTOM_OPS_ARRAY=(
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
+        "kv_quant_sparse_flash_attention_vllm"
         "moe_gating_top_k_hash"
         #"compressor"  # A6: served by delivered cann_ops_transformer.compressor
         "compressor_metadata"

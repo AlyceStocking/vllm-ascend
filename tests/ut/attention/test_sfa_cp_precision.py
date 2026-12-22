@@ -14,7 +14,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     DCPContext,
     DCPGatherContext,
 )
-from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import A5DeviceAdaptor, A6DeviceAdaptor, BaseDeviceAdaptor
 
 
 def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
@@ -547,3 +547,44 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     assert metadata.dcp_context.gather_context is None
     impl._start_dcp_query_gather.assert_not_called()
     impl._merge_dcp_outputs.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "adaptor,rope_dim,dtype,return_lse,custom",
+    [
+        (A6DeviceAdaptor, 0, torch.int8, False, True),
+        (A6DeviceAdaptor, 64, torch.int8, False, True),
+        (A6DeviceAdaptor, 64, torch.int8, True, True),
+        (A6DeviceAdaptor, 0, torch.float8_e4m3fn, False, True),
+        (A6DeviceAdaptor, 64, torch.float8_e4m3fn, False, True),
+        (A6DeviceAdaptor, 64, torch.float8_e4m3fn, True, True),
+        (BaseDeviceAdaptor, 64, torch.float8_e4m3fn, False, False),
+        (BaseDeviceAdaptor, 64, torch.int8, False, False),
+    ],
+)
+def test_packed_qsfa_rope_routing(adaptor, rope_dim, dtype, return_lse, custom):
+    q = torch.zeros(2, 64, 512, dtype=torch.bfloat16)
+    pe = torch.ones(2, 64, rope_dim, dtype=q.dtype) if rope_dim else None
+    kv = torch.zeros(1, 128, 1, 528 + 2 * rope_dim, dtype=dtype)
+    indices = torch.zeros(2, 1, 2051, dtype=torch.int32)
+    ends = torch.tensor([2], dtype=torch.int32)
+    args = SimpleNamespace(scale=0.04, qk_rope_head_dim=rope_dim, is_kimi_k31=False)
+    metadata = SimpleNamespace(block_table=torch.tensor([[0]]))
+    output = (object(), object(), object())
+    with (
+        patch(
+            "torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm", create=True, return_value=output
+        ) as local,
+        patch("torch_npu.npu_kv_quant_sparse_flash_attention", create=True, return_value=output) as sdk,
+    ):
+        result = adaptor.execute_sparse_flash_attention_process(
+            args, q, pe, (kv,), indices, metadata, ends, ends, return_lse=return_lse
+        )
+    called, idle = (local, sdk) if custom else (sdk, local)
+    idle.assert_not_called()
+    assert result is (output if return_lse else output[0])
+    passed = called.call_args.kwargs
+    assert passed["key"] is kv and passed["value"] is kv and passed["sparse_indices"] is indices
+    assert passed["rope_head_dim"] == rope_dim
+    assert passed.get("return_softmax_lse", False) == return_lse
+    torch.testing.assert_close(passed["query"], torch.cat((q, pe), dim=-1) if rope_dim else q)

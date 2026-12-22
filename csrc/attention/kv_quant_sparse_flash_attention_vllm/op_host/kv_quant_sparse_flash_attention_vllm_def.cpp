@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include <vector>
 #include "register/op_def_registry.h"
 
 namespace ops {
@@ -100,71 +101,83 @@ public:
         this->AICore().AddConfig("ascend910b", aicore_config);
         this->AICore().AddConfig("ascend910_93", aicore_config);
 
-        OpAICoreConfig aicore_config_95;
-        aicore_config_95.Input("query")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("key")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("value")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("sparse_indices")
-            .ParamType(REQUIRED)
-            .DataTypeList({ge::DT_INT32})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("key_dequant_scale")
-            .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_FLOAT})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("value_dequant_scale")
-            .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_FLOAT})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("block_table")
-            .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("actual_seq_lengths_query")
-            .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Input("actual_seq_lengths_kv")
-            .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config_95.Output("attention_out")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16})
-            .FormatList({ge::FORMAT_ND});
-        aicore_config_95.Output("softmax_max")
-            .ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT})
-            .FormatList({ge::FORMAT_ND});
-        aicore_config_95.Output("softmax_sum")
-            .ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT})
-            .FormatList({ge::FORMAT_ND});
-        aicore_config_95.DynamicCompileStaticFlag(true)
-            .DynamicFormatFlag(true)
-            .DynamicRankSupportFlag(true)
-            .DynamicShapeSupportFlag(true)
-            .NeedCheckSupportFlag(false)
-            .PrecisionReduceFlag(true);
-        this->AICore().AddConfig("ascend950", aicore_config_95);
+        auto configurePackedKv = [](OpAICoreConfig &config, const std::vector<ge::DataType> &queryTypes,
+                                    const std::vector<ge::DataType> &kvTypes) {
+            config.Input("query")
+                .ParamType(REQUIRED)
+                .DataType(queryTypes)
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("key")
+                .ParamType(REQUIRED)
+                .DataType(kvTypes)
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("value")
+                .ParamType(REQUIRED)
+                .DataType(kvTypes)
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("sparse_indices")
+                .ParamType(REQUIRED)
+                .DataTypeList({ge::DT_INT32})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("key_dequant_scale")
+                .ParamType(OPTIONAL)
+                .DataTypeList({ge::DT_FLOAT})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("value_dequant_scale")
+                .ParamType(OPTIONAL)
+                .DataTypeList({ge::DT_FLOAT})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("block_table")
+                .ParamType(OPTIONAL)
+                .DataTypeList({ge::DT_INT32})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("actual_seq_lengths_query")
+                .ParamType(OPTIONAL)
+                .DataTypeList({ge::DT_INT32})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Input("actual_seq_lengths_kv")
+                .ParamType(OPTIONAL)
+                .DataTypeList({ge::DT_INT32})
+                .FormatList({ge::FORMAT_ND})
+                .AutoContiguous();
+            config.Output("attention_out")
+                .ParamType(REQUIRED)
+                .DataType(queryTypes)
+                .FormatList({ge::FORMAT_ND});
+            config.Output("softmax_max")
+                .ParamType(REQUIRED)
+                .DataTypeList({ge::DT_FLOAT})
+                .FormatList({ge::FORMAT_ND});
+            config.Output("softmax_sum")
+                .ParamType(REQUIRED)
+                .DataTypeList({ge::DT_FLOAT})
+                .FormatList({ge::FORMAT_ND});
+            config.DynamicCompileStaticFlag(true)
+                .DynamicFormatFlag(true)
+                .DynamicRankSupportFlag(true)
+                .DynamicShapeSupportFlag(true)
+                .NeedCheckSupportFlag(false)
+                .PrecisionReduceFlag(true);
+        };
+        OpAICoreConfig a5;
+        configurePackedKv(a5, {ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16},
+                          {ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8,
+                           ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_INT8});
+        this->AICore().AddConfig("ascend950", a5);
+
+        OpAICoreConfig a6;
+        configurePackedKv(a6, {ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT16},
+                          {ge::DT_FLOAT8_E4M3FN, ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_INT8});
+        this->AICore().AddConfig("ascend960dt", a6);
+        this->AICore().AddConfig("ascend960pr", a6);
     }
 };
 OP_ADD(KvQuantSparseFlashAttentionVllm);

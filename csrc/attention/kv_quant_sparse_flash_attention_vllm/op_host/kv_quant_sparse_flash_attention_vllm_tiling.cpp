@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "../op_kernel/qsfa_a6_decode.h"
 #include "../op_kernel/arch35/qsfa_a5_address_precompute.h"
 #include <map>
 #include <vector>
@@ -32,8 +33,32 @@ using std::pair;
 using namespace ge;
 using namespace AscendC;
 namespace optiling {
-
 namespace {
+bool IsA6(NpuArch arch)
+{
+    return arch == NpuArch::DAV_9201 || arch == NpuArch::DAV_9202;
+}
+
+uint32_t A6PairBudget(const QSFATilingInfo &info, uint32_t cores)
+{
+    // On 968B7, FP8 graph replay timed out at 33 and 40 pairs. Use the verified
+    // 32-pair range for this layout and distribute additional rows over the same pairs.
+    constexpr uint32_t verifiedPairs = 32;
+    if (info.inputKvType == ge::DT_FLOAT8_E4M3FN && info.qLayout == QSFALayout::TND &&
+        info.kvLayout == QSFALayout::PA_BSND && info.gSize == qsfa_a6::HEADS) {
+        return std::min(cores, verifiedPairs);
+    }
+    return cores;
+}
+
+uint32_t A6LaunchParts(const QSFATilingInfo &info, uint32_t cores)
+{
+    if (info.qLayout != QSFALayout::TND || info.kvLayout != QSFALayout::PA_BSND) {
+        return 1;
+    }
+    return qsfa_a6::LaunchParts(info.s1Size, A6PairBudget(info, cores), info.gSize, info.sparseBlockCount);
+}
+
 constexpr uint64_t KV_WORKSPACE_LIMIT_BYTES = 256ULL * 1024 * 1024;
 constexpr uint64_t MIN_KV_ROW_REUSE = 8;
 
@@ -392,8 +417,10 @@ void QSFAMlaTiling::GenTilingKey()
         pageAttention = 1U;
     }
 
+    const uint32_t templateMode = IsA6(qsfaInfo_->npuArch) && qsfaInfo_->ropeHeadDim == 0 ?
+        A6_NOPE_TEMPLATE : static_cast<uint32_t>(perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE);
     tilingKey_ = GET_TPL_TILING_KEY(0U, pageAttention, layoutQuery, layoutKV, \
-        perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE, static_cast<uint32_t>(qsfaInfo_->gSize > 64)); // G大于64时核间切G
+        templateMode, static_cast<uint32_t>(qsfaInfo_->gSize > 64)); // G大于64时核间切G
 
     OP_LOGI(qsfaInfo_->opName, "QSFA tilingKey_: %lu.", tilingKey_);
 }
@@ -579,7 +606,7 @@ void QSFAMlaTiling::CalcFDWorkSpace(const uint32_t actCoreNum)
 void QSFAMlaTiling::GetWorkspaceSize()
 {
     uint32_t actCoreNum = coreNum_;
-    if (qsfaInfo_->isA5) {
+    if (qsfaInfo_->isA5 || IsA6(qsfaInfo_->npuArch)) {
         workspaceSize_ = libapiSize_;
         constexpr uint32_t TRIPLE_BUFFER_NUM = 3;
         constexpr uint32_t S2_BASE_SIZE = 128;            // S2轴基本块大小
@@ -591,7 +618,10 @@ void QSFAMlaTiling::GetWorkspaceSize()
                 * TRIPLE_BUFFER_NUM * (aicNum >> 1));
         }
         const bool noRope = qsfaInfo_->dSizeVInput == qsfa_a5::kNoRopePackedBytes;
-        if (qsfaInfo_->kvLayout == QSFALayout::PA_BSND &&
+        if (IsA6(qsfaInfo_->npuArch)) {
+            const uint32_t parts = A6LaunchParts(*qsfaInfo_, aicNum_);
+            workspaceSize_ += qsfa_a6::PeerOffset(qsfaInfo_->s1Size, parts) * sizeof(float);
+        } else if (qsfaInfo_->kvLayout == QSFALayout::PA_BSND &&
             qsfa_a5::SupportsAddressPrecomputeKv(qsfaInfo_->inputKvType == ge::DT_INT8,
                 qsfaInfo_->inputKvType == ge::DT_FLOAT8_E4M3FN, noRope) &&
             qsfa_a5::CanPrecomputeAddresses(qsfaInfo_->blockSize, qsfaInfo_->maxBlockNumPerBatch,
@@ -648,8 +678,18 @@ void QSFAMlaTiling::CalcBlockDim()
         }
     }
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(qsfaInfo_->platformInfo);
+    if (IsA6(qsfaInfo_->npuArch)) {
+        const uint32_t parts = A6LaunchParts(*qsfaInfo_, aicNum_);
+        const uint32_t pairs = A6PairBudget(*qsfaInfo_, aicNum_);
+        if (qsfaInfo_->qLayout == QSFALayout::TND && qsfaInfo_->gSize == qsfa_a6::HEADS &&
+            qsfaInfo_->s1Size > 0) {
+            usedCoreNum_ = qsfaInfo_->s1Size <= pairs / parts ? qsfaInfo_->s1Size * parts :
+                std::min<uint32_t>(usedCoreNum_, pairs);
+            tilingData_.singleCoreParams.set_usedCoreNum(usedCoreNum_);
+        }
+    }
     auto aicNum = usedCoreNum_;
-    auto aivNum = 2 * usedCoreNum_;
+    auto aivNum = IsA6(qsfaInfo_->npuArch) ? usedCoreNum_ : 2 * usedCoreNum_;
 
     blockDim_ = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
     OP_LOGI(qsfaInfo_->opName, "QSFA block dim: %u aiv Num: %u aic Num: %u.", blockDim_, aivNum, aicNum);
@@ -1319,7 +1359,7 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSizes() const
 
 ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSparseAndHeadDim() const
 {
-    if (isA5_) {
+    if (isA5_ || IsA6(npuArch_)) {
         if (inputKvType_ == ge::DT_HIFLOAT8) {
             OP_CHECK_IF(sparseBlockCount_ != 2048,
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "sparse block count",
@@ -1396,10 +1436,11 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantDtype() const
                 QSFADataTypeToSerialString(ge::DT_INT8)),
             return ge::GRAPH_FAILED);
     } else {
-        OP_CHECK_IF(inputKvType_ != ge::DT_INT8,
+        const bool allowFp8 = IsA6(npuArch_);
+        OP_CHECK_IF(inputKvType_ != ge::DT_INT8 && !(allowFp8 && inputKvType_ == ge::DT_FLOAT8_E4M3FN),
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(opName_, "key and value",
                 QSFADataTypeToSerialString(inputKvType_).c_str(),
-                "The dtype of key and value must be " + QSFADataTypeToSerialString(ge::DT_INT8)),
+                allowFp8 ? "expected INT8 or FLOAT8_E4M3FN" : "expected INT8"),
             return ge::GRAPH_FAILED);
     }
 
@@ -1685,7 +1726,7 @@ ge::graphStatus QSFAInfoParser::GetNpuInfo()
 
     npuArch_ = qsfaAscendcPlat.GetCurNpuArch();
     isA5_ = (npuArch_ == NpuArch::DAV_3510);
-    if (npuArch_ != NpuArch::DAV_2201 && npuArch_ != NpuArch::DAV_3510) {
+    if (npuArch_ != NpuArch::DAV_2201 && npuArch_ != NpuArch::DAV_3510 && !IsA6(npuArch_)) {
         OPS_REPORT_VECTOR_INNER_ERR(opName_, "Npu Arch Version[%d] is not support.", static_cast<int32_t>(npuArch_));
         return GRAPH_FAILED;
     }
