@@ -1,0 +1,32 @@
+Subject: [PATCH] fix: wait for the second PoolKeyIndexer vector core only on 1:2 hardware
+
+Project: https://gitcode.com/cann/ops-transformer
+Base-commit: d7851708b24997b979e4f2dbf4898ac6ed89d9ff
+
+Apply from the ops-transformer repository with git apply <path-to-this-patch>.
+Rebuild PoolKeyIndexer for the target SoC before deploying the updated operator.
+On Ascend960DT a single vector core signals each cube core. Waiting for
+a second vector core at the end of ProcessMain can stall the kernel.
+Keep both waits for the second core on platforms with two vector cores.
+
+diff --git a/attention/pool_key_indexer/op_kernel/arch35/pool_key_indexer_kernel_arch35.h b/attention/pool_key_indexer/op_kernel/arch35/pool_key_indexer_kernel_arch35.h
+index b4f7625f9fdf2ce862f20771f5de9ef6e3ab31d1..08e7d53e283c0702bf7fe6cf74fa6ce6831fb732 100644
+--- a/attention/pool_key_indexer/op_kernel/arch35/pool_key_indexer_kernel_arch35.h
++++ b/attention/pool_key_indexer/op_kernel/arch35/pool_key_indexer_kernel_arch35.h
+@@ -992,9 +992,11 @@ __aicore__ inline void PoolKeyIndexerKernel<LIT>::ProcessMain()
+         CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(PkiCommon::ConstInfo::CROSS_VC_EVENT + 0);
+         CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(PkiCommon::ConstInfo::CROSS_VC_EVENT + 1);
+-        // 补齐 AIV1 槽对称消费
+-        CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(PkiCommon::ConstInfo::CROSS_VC_EVENT +
+-                                                                          PkiCommon::ConstInfo::AIV0_AIV1_OFFSET + 0);
+-        CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(PkiCommon::ConstInfo::CROSS_VC_EVENT +
+-                                                                          PkiCommon::ConstInfo::AIV0_AIV1_OFFSET + 1);
++        // Only the second AIV in a 1:2 pair signals these slots.
++        if (PkiCommon::GetPkiAivPerAic() == 2) {
++            CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(
++                PkiCommon::ConstInfo::CROSS_VC_EVENT + PkiCommon::ConstInfo::AIV0_AIV1_OFFSET + 0);
++            CrossCoreWaitFlag<PkiCommon::ConstInfo::PKI_SYNC_MODE4, PIPE_FIX>(
++                PkiCommon::ConstInfo::CROSS_VC_EVENT + PkiCommon::ConstInfo::AIV0_AIV1_OFFSET + 1);
++        }
+     }
+ }
