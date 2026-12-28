@@ -80,7 +80,6 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
-from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
@@ -427,8 +426,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # 70B or MTP layers: KDA + MoE without HC.
         if not self.mhc or self.is_mtp_layer:
             mtp_sequence_parallel = self.is_mtp_layer and self.is_sequence_parallel
-            if mtp_sequence_parallel:
-                hidden_states = sp_shard(pad_sequence_parallel_tokens(hidden_states))
+            # In SP the predictor has already sharded the input before eh_proj.
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
@@ -440,7 +438,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 positions=positions,
             )
             if mtp_sequence_parallel:
-                attn_output = sp_reduce_scatter(pad_sequence_parallel_tokens(attn_output))
+                attn_output = sp_reduce_scatter(attn_output)
             hidden_states, residual = self.post_attention_layernorm(attn_output, residual=residual)
             if self._mlp_is_moe:
                 hidden_states = self.mlp(hidden_states, already_sequence_parallel=mtp_sequence_parallel)
@@ -502,7 +500,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            x = sp_reduce_scatter(pad_sequence_parallel_tokens(x))
+            x = sp_reduce_scatter(x)
 
         # Apply post-attention mixing, pre-FFN mixing, then input RMSNorm.
         residual, post, comb, x = self.hc_post_pre(
@@ -770,7 +768,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
-            hidden_states = sp_shard(pad_sequence_parallel_tokens(hidden_states))
+            # sp_shard and sp_reduce_scatter pad only when needed, avoiding a
+            # full activation copy for TP-aligned batches on every layer.
+            hidden_states = sp_shard(hidden_states)
 
         aux_hidden_states: list[torch.Tensor] = []
         if pp_group.is_first_rank and 0 in self.aux_hidden_state_layers:

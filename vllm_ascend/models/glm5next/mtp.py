@@ -21,6 +21,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MixtureOfExperts
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.models.common.ops.sequence_parallel import sp_shard
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -98,6 +99,10 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.hnorm.weight,
             self.enorm.variance_epsilon,
         )
+        if self.mtp_block.is_sequence_parallel:
+            # The replicated, bias-free projection is row-wise and preserves
+            # zero padding. Only project this rank's tokens, not the whole batch.
+            eh_input = sp_shard(eh_input)
         hidden_states = self.eh_proj(eh_input)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
