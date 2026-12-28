@@ -27,8 +27,8 @@ from vllm_ascend.utils import get_mamba_cache_mode
 
 @contextmanager
 def _disable_upstream_graph_staging(builder):
-    # Only the parent build uses CUDA-specific staging. Restore the real
-    # graph mode before preparing persistent NPU buffers, even on failure.
+    # TODO: Keep staging local until upstream also bounds padded request rows
+    # by the capture limit and can reuse RecoverSSM's constant counts on NPU.
     builder._ascend_full_graph = builder.use_full_cuda_graph
     builder.use_full_cuda_graph = False
     try:
@@ -175,19 +175,25 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             or batch_size > min(self.spec_state_indices_tensor.shape[0], self.decode_cudagraph_max_bs)
         ):
             return
-        # TODO: Fuse staging with an Ascend Triton kernel; upstream currently requires CUDA tensors.
         count = metadata.num_spec_decodes
         states = self.spec_state_indices_tensor[:batch_size]
         starts = self.spec_query_start_loc[: batch_size + 1]
-        accepted = self.num_accepted_tokens[:batch_size]
-        states[:count].copy_(metadata.spec_state_indices_tensor)
-        states[count:].zero_()
-        starts[: count + 1].copy_(metadata.spec_query_start_loc)
-        starts[count + 1 :].copy_(metadata.spec_query_start_loc[-1:].expand(batch_size - count))
-        accepted.fill_(1)
+        # RecoverSSM already supplies a view of its persistent ones for convolution.
+        # Sampler acceptance counts are passed separately at commit time.
+        if count == batch_size:
+            # Even a single request can replay with a shorter device query span.
+            states.copy_(metadata.spec_state_indices_tensor)
+            starts.copy_(metadata.spec_query_start_loc)
+        else:
+            states[:count].copy_(metadata.spec_state_indices_tensor)
+            states[count:].zero_()
+            starts[: count + 1].copy_(metadata.spec_query_start_loc)
+            starts[count + 1 :].copy_(metadata.spec_query_start_loc[-1:].expand(batch_size - count))
+            # Extend the same view to cover the graph's dummy rows without a fill.
+            assert self.recoverssm_num_accepted_tokens is not None
+            metadata.num_accepted_tokens = self.recoverssm_num_accepted_tokens[:batch_size]
         metadata.spec_state_indices_tensor = states
         metadata.spec_query_start_loc = starts
-        metadata.num_accepted_tokens = accepted
         metadata.recoverssm_commit = replace(
             metadata.recoverssm_commit,
             state_indices=states,

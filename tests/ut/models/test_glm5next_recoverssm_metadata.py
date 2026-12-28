@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
@@ -137,38 +138,52 @@ def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
 
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_graph_staging_reuses_addresses_and_clears_prior_rows(adaptive):
-    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder._adaptive_verification = adaptive
-    builder.use_full_cuda_graph = True
-    builder.decode_cudagraph_max_bs = 8
-    builder.spec_state_indices_tensor = torch.full((4, 1), 99, dtype=torch.int32)
-    builder.spec_query_start_loc = torch.full((builder.decode_cudagraph_max_bs + 1,), 99, dtype=torch.int32)
-    builder.num_accepted_tokens = torch.full((builder.decode_cudagraph_max_bs,), 99, dtype=torch.int32)
+    def make_builder(spec, names, config, device):
+        config.cache_config.use_kda_recoverssm = True
+        return Glm5NextRecoverSSMMetadataBuilder(spec, names, config, device)
+
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=2,
+        num_speculative_tokens=5,
+        enable_adaptive_verification=adaptive,
+        builder_cls=make_builder,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder.recoverssm_context = Mock()
+    builder.num_accepted_tokens.fill_(99)
     addresses = [
-        t.data_ptr()
-        for t in (builder.spec_state_indices_tensor, builder.spec_query_start_loc, builder.num_accepted_tokens)
+        builder.spec_state_indices_tensor.data_ptr(),
+        builder.spec_query_start_loc.data_ptr(),
+        builder.recoverssm_num_accepted_tokens.data_ptr(),
     ]
-    for blocks, lengths in [([3, 1], [6, 2]), ([1, 3], [2, 6]), ([2], [1])]:
-        starts = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
-        indices = torch.tensor(blocks, dtype=torch.int32).reshape(-1, 1)
-        metadata = SimpleNamespace(
-            num_spec_decodes=len(blocks),
-            num_spec_decode_tokens=sum(lengths),
-            num_prefills=0,
-            num_decodes=0,
-            spec_state_indices_tensor=indices,
-            spec_query_start_loc=starts,
-            recoverssm_commit=KDARecoverSSMCommitMetadata(indices, starts, None, None),
+    for blocks, lengths in [
+        ([3], [6]),  # MTP5 verify, then a shorter replay in the same graph.
+        ([2], [1]),
+        ([3, 1, 2, 4], [6, 2, 3, 1]),
+        ([3, 1], [6, 2, 0, 0]),
+        ([1, 3], [2, 6, 0, 0]),
+        ([2], [1, 0, 0, 0]),
+        ([1], [6]),
+    ]:
+        batch_size = len(lengths)
+        common = create_common_attn_metadata(BatchSpec(seq_lens=[32] * batch_size, query_lens=lengths), 16, device)
+        common.is_prefilling.zero_()
+        common.block_table_tensor[: len(blocks), 0] = torch.tensor(blocks, dtype=torch.int32)
+        metadata = builder.build(
+            0, common, torch.full((batch_size,), 3, dtype=torch.int32), common.query_start_loc_cpu.diff() - 1
         )
-        builder._build_conv_metadata(SimpleNamespace(num_reqs=4), metadata, None)
+        assert metadata.num_spec_decodes == len(blocks)
         assert metadata.spec_decode_metadata.use_upstream_conv is adaptive
         conv = metadata.spec_decode_metadata.spec_causal_conv1d
         assert conv.query_start_loc is metadata.recoverssm_commit.query_start_loc
         assert conv.num_accepted_tokens is metadata.num_accepted_tokens
         assert torch.equal(conv.cache_indices, metadata.recoverssm_commit.state_indices[:, 0])
-        assert metadata.spec_state_indices_tensor[:, 0].tolist() == blocks + [0] * (4 - len(blocks))
-        assert metadata.spec_query_start_loc.tolist() == starts.tolist() + [starts[-1].item()] * (4 - len(blocks))
-        assert metadata.num_accepted_tokens.tolist() == [1] * 4
+        assert metadata.spec_state_indices_tensor[:, 0].tolist() == blocks + [0] * (batch_size - len(blocks))
+        assert torch.equal(metadata.spec_query_start_loc, common.query_start_loc)
+        assert metadata.num_accepted_tokens.tolist() == [1] * batch_size
+        assert (builder.num_accepted_tokens == 99).all()
         assert metadata.recoverssm_commit.state_indices is metadata.spec_state_indices_tensor
         assert metadata.recoverssm_commit.query_start_loc is metadata.spec_query_start_loc
         assert addresses == [
